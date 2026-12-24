@@ -8,7 +8,7 @@ import { GitManager } from "./git.js";
 import { Logger, LogLevel } from "./logger.js";
 import { connectionDiagnostics } from "./diagnostics.js";
 import { resolveHostname } from "./dnsResolver.js";
-import type { Summary, UnchangedWatcherEntry } from "./types.js";
+import type { CheckResult, Summary, UnchangedWatcherEntry, WatcherSite } from "./types.js";
 import { appendFileSync } from "fs";
 import { naturalCompare, calculateDaysSince, formatWatcherSummaryEntry, isRealDomainChange } from "./utils.js";
 
@@ -202,6 +202,94 @@ function updateSuccessSince(site: { success_since?: string }, newValue: string):
   if (site.success_since !== newValue) {
     site.success_since = newValue;
   }
+}
+
+/**
+ * Applies an antibot-accepted result to watcher state and summary.
+ * Exported for testability.
+ */
+export function processAntibotAcceptedResult(
+  site: WatcherSite,
+  result: CheckResult,
+  summary: Summary,
+  hadFailureBeforeThisRun: boolean,
+  nowFormatted: string,
+  logger?: { warn: (siteName: string, message: string) => void },
+): void {
+  const workingSet = selectPatternAwareWorkingSet(result.newHost, result.additionalWorkingDomains);
+  if (workingSet.crossPatternDomains.length > 0) {
+    logger?.warn(
+      result.siteName,
+      `Pattern likely changed: discovered domain(s) with different base pattern — ${workingSet.crossPatternDomains.join(', ')} (expected pattern around ${result.newHost})`
+    );
+  }
+
+  const effectiveNewHost = workingSet.canonicalHost;
+  const antibotActuallyChanged = effectiveNewHost !== site.last_known_mirror;
+  const hasAdditionalPatternDomains = workingSet.additionalPatternDomains.length > 0;
+
+  // Generate replacements when canonical host changed OR when force_search_ahead
+  // collected additional pattern domains (even if canonical host stayed the same).
+  // This mirrors the non-antibot branch which always calls addReplacementEntries
+  // when shouldUpdate is true, preventing loss of collected working domains.
+  if (antibotActuallyChanged || hasAdditionalPatternDomains) {
+    if (antibotActuallyChanged) {
+      summary.antibotAccepted++;
+
+      // Add to errors list for reporting (but not counted as failed)
+      const errorMsg = result.error || result.result.error || "Antibot detected, but accepted by config";
+      const checkedDomain = result.actualCheckedDomain || result.startedHost || result.oldHost;
+      summary.errors.push({
+        siteName: result.siteName,
+        error: errorMsg,
+        domain: checkedDomain,
+        type: 'antibot_accepted',
+        checkDurationMs: result.checkDurationMs,
+      });
+
+      // Add warning for filter maintainers about antibot protection
+      const fromHost = result.startedHost || result.oldHost;
+      summary.warnings.push(
+        `${result.siteName}: Domain redirected (${fromHost} → ${effectiveNewHost}) but protected by antibot - old domain may remain in filter rules`
+      );
+    }
+
+    summary.updated++;
+
+    // Get last pattern domain from history if pattern_changed is true
+    const patternChangedDomain = site.pattern_changed && site.heuristic_history && site.heuristic_history.length > 0
+      ? site.heuristic_history[site.heuristic_history.length - 1]
+      : undefined;
+
+    const oldLastKnownMirror = site.last_known_mirror;
+    const replacementSources = getReplacementSources(site, oldLastKnownMirror);
+    addReplacementEntries(
+      summary,
+      result.siteName,
+      replacementSources,
+      effectiveNewHost,
+      result.startedHost || "",
+      result.checkDurationMs,
+      patternChangedDomain,
+      workingSet.additionalPatternDomains,
+    );
+
+    // Update watcher on successful change.
+    // Assignment of the same value is a no-op in the YAML diff — no churn.
+    site.last_known_mirror = effectiveNewHost;
+  } else {
+    summary.unchanged++;
+  }
+
+  // Single cleanup block — runs for both changed and unchanged antibot.
+  // updateSuccessSince on host change, failure→success transition, or
+  // first-time initialization (no prior state).
+  if (antibotActuallyChanged || hadFailureBeforeThisRun || !site.success_since) {
+    updateSuccessSince(site, nowFormatted);
+  }
+  delete site.failed_days;
+  delete site.failed_since;
+  delete site.potentially_dead;
 }
 
 /**
@@ -410,69 +498,14 @@ export async function main() {
       );
       // NOTE: last_known_mirror is NOT updated - it stays on the last pattern domain
     } else if (isAntibotAccepted && result.shouldUpdate) {
-      // Antibot accepted: compute effective new host first to check if anything actually changed
-      const workingSetAntibot = selectPatternAwareWorkingSet(result.newHost, result.additionalWorkingDomains);
-      if (workingSetAntibot.crossPatternDomains.length > 0) {
-        logger.warn(result.siteName, `Pattern likely changed: discovered domain(s) with different base pattern — ${workingSetAntibot.crossPatternDomains.join(', ')} (expected pattern around ${result.newHost})`);
-      }
-      const effectiveNewHostAntibot = workingSetAntibot.canonicalHost;
-      const antibotActuallyChanged = effectiveNewHostAntibot !== site.last_known_mirror;
-
-      if (antibotActuallyChanged) {
-        summary.antibotAccepted++;
-
-        // Add to errors list for reporting (but not counted as failed)
-        const errorMsg = result.error || result.result.error || "Antibot detected, but accepted by config";
-        const checkedDomain = result.actualCheckedDomain || result.startedHost || result.oldHost;
-        summary.errors.push({
-          siteName: result.siteName,
-          error: errorMsg,
-          domain: checkedDomain,
-          type: 'antibot_accepted',
-          checkDurationMs: result.checkDurationMs,
-        });
-
-        // Add warning for filter maintainers about antibot protection
-        const fromHost = result.startedHost || result.oldHost;
-        summary.warnings.push(
-          `${result.siteName}: Domain redirected (${fromHost} → ${effectiveNewHostAntibot}) but protected by antibot - old domain may remain in filter rules`
-        );
-
-        summary.updated++;
-
-        // Get last pattern domain from history if pattern_changed is true
-        const patternChangedDomain = site.pattern_changed && site.heuristic_history && site.heuristic_history.length > 0
-          ? site.heuristic_history[site.heuristic_history.length - 1]
-          : undefined;
-
-        const oldLastKnownMirrorAntibot = site.last_known_mirror;
-        const replacementSources = getReplacementSources(site, oldLastKnownMirrorAntibot);
-        addReplacementEntries(
-          summary,
-          result.siteName,
-          replacementSources,
-          effectiveNewHostAntibot,
-          result.startedHost || "",
-          result.checkDurationMs,
-          patternChangedDomain,
-          workingSetAntibot.additionalPatternDomains,
-        );
-
-        // Update watcher on successful change
-        site.last_known_mirror = effectiveNewHostAntibot;
-      } else {
-        summary.unchanged++;
-      }
-
-      // Single cleanup block — runs for both antibotActuallyChanged and unchanged.
-      // updateSuccessSince on host change, failure→success transition, or
-      // first-time initialization (no prior state).
-      if (antibotActuallyChanged || hadFailureBeforeThisRun.get(result.siteName) || !site.success_since) {
-        updateSuccessSince(site, nowFormatted);
-      }
-      delete site.failed_days;
-      delete site.failed_since;
-      delete site.potentially_dead;
+      processAntibotAcceptedResult(
+        site,
+        result,
+        summary,
+        hadFailureBeforeThisRun.get(result.siteName) ?? false,
+        nowFormatted,
+        logger,
+      );
     } else if (result.shouldUpdate) {
       // Only update filters if check was successful
       if (result.result.success) {

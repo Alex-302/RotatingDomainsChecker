@@ -1,10 +1,10 @@
 import { describe, test, expect, beforeAll, afterAll, jest } from '@jest/globals';
-import { gitSkipReason, naturalCompare, selectFirstByOrder, calculateDaysSince, selectPatternAwareWorkingSet, isRealDomainChange } from '../src/index.js';
+import { gitSkipReason, naturalCompare, selectFirstByOrder, calculateDaysSince, selectPatternAwareWorkingSet, isRealDomainChange, processAntibotAcceptedResult } from '../src/index.js';
 import { loadWatchers, saveWatchers } from '../src/config.js';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
-import type { Summary, ReplacementPair } from '../src/types.js';
+import type { CheckResult, ReplacementPair, Summary } from '../src/types.js';
 
 // ============================================================================
 // 11. naturalCompare and selectFirstByOrder
@@ -1055,5 +1055,221 @@ describe('11.11 success_since first-time initialization (no prior state)', () =>
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+// ============================================================================
+// 11.12 Antibot + additionalWorkingDomains: replacements generated even when canonical host unchanged
+// ============================================================================
+describe('11.12 antibot + additionalWorkingDomains: replacements generated when canonical unchanged', () => {
+  function makeSummary(): Summary {
+    return {
+      totalSites: 1,
+      checked: 1,
+      updated: 0,
+      unchanged: 0,
+      failed: 0,
+      antibotAccepted: 0,
+      antibotBlocked: 0,
+      replacements: [],
+      errors: [],
+      warnings: [],
+    };
+  }
+
+  function makeResult(overrides: Partial<CheckResult> = {}): CheckResult {
+    return {
+      siteName: 'testsite',
+      oldHost: 'example2088.com',
+      newHost: 'example2088.com',
+      hostChanged: false,
+      startedHost: 'example2088.com',
+      result: {
+        success: true,
+        finalUrl: 'https://example2088.com/',
+        finalHost: 'example2088.com',
+        statusCode: 403,
+        redirectChain: [],
+        antibotDetected: true,
+      },
+      shouldUpdate: true,
+      checkDurationMs: 123,
+      ...overrides,
+    };
+  }
+
+  test('host unchanged + additional pattern domains → replacements generated', () => {
+    const site = {
+      last_known_mirror: 'example2088.com',
+      success_since: '2026-07-22 14:04',
+    };
+    const summary = makeSummary();
+
+    processAntibotAcceptedResult(
+      site,
+      makeResult({
+        additionalWorkingDomains: [
+          'example2089.com',
+          'example2090.com',
+          'example2091.com',
+          'example2096.com',
+          'example2097.com',
+          'example2098.com',
+          'example2099.com',
+          'example2100.com',
+        ],
+      }),
+      summary,
+      false,
+      '2026-07-22 17:21',
+    );
+
+    // Canonical host stays the same, but all additional pattern domains are written.
+    expect(site.last_known_mirror).toBe('example2088.com');
+    expect(summary.replacements.map(r => r.newHost)).toEqual([
+      'example2088.com',
+      'example2089.com',
+      'example2090.com',
+      'example2091.com',
+      'example2096.com',
+      'example2097.com',
+      'example2098.com',
+      'example2099.com',
+      'example2100.com',
+    ]);
+    expect(summary.replacements.every(r => r.oldHost === 'example2088.com')).toBe(true);
+    expect(summary.updated).toBe(1);
+    expect(summary.unchanged).toBe(0);
+    // Antibot counters and diagnostics stay empty because the host did not change.
+    expect(summary.antibotAccepted).toBe(0);
+    expect(summary.errors).toHaveLength(0);
+    expect(summary.warnings).toHaveLength(0);
+    // No actual state transition, so success_since stays unchanged.
+    expect(site.success_since).toBe('2026-07-22 14:04');
+  });
+
+  test('host changed + additional domains → antibot errors and warnings generated', () => {
+    const site = {
+      last_known_mirror: 'example001.com',
+      success_since: '2026-07-20 10:00',
+    };
+    const summary = makeSummary();
+
+    processAntibotAcceptedResult(
+      site,
+      makeResult({
+        oldHost: 'example001.com',
+        newHost: 'example010.com',
+        startedHost: 'example001.com',
+        additionalWorkingDomains: ['example015.com', 'example005.com'],
+      }),
+      summary,
+      false,
+      '2026-07-22 17:21',
+    );
+
+    // Canonical host changes to the lowest working pattern domain.
+    expect(site.last_known_mirror).toBe('example005.com');
+    expect(summary.replacements.map(r => r.newHost)).toEqual([
+      'example005.com',
+      'example010.com',
+      'example015.com',
+    ]);
+    expect(summary.updated).toBe(1);
+    expect(summary.unchanged).toBe(0);
+    expect(summary.antibotAccepted).toBe(1);
+    expect(summary.errors).toHaveLength(1);
+    expect(summary.errors[0].type).toBe('antibot_accepted');
+    expect(summary.warnings).toHaveLength(1);
+    expect(summary.warnings[0]).toContain('example005.com');
+    expect(site.success_since).toBe('2026-07-22 17:21');
+  });
+
+  test('host unchanged without additional domains → unchanged, no replacements', () => {
+    const site = {
+      last_known_mirror: 'example001.com',
+      success_since: '2026-07-20 10:00',
+    };
+    const summary = makeSummary();
+
+    processAntibotAcceptedResult(
+      site,
+      makeResult({
+        oldHost: 'example001.com',
+        newHost: 'example001.com',
+        startedHost: 'example001.com',
+        additionalWorkingDomains: [],
+      }),
+      summary,
+      false,
+      '2026-07-22 17:21',
+    );
+
+    expect(site.last_known_mirror).toBe('example001.com');
+    expect(summary.replacements).toHaveLength(0);
+    expect(summary.updated).toBe(0);
+    expect(summary.unchanged).toBe(1);
+    expect(summary.antibotAccepted).toBe(0);
+    expect(summary.errors).toHaveLength(0);
+    expect(summary.warnings).toHaveLength(0);
+    expect(site.success_since).toBe('2026-07-20 10:00');
+  });
+
+  test('additional non-pattern domains → unchanged, no replacements', () => {
+    const site = {
+      last_known_mirror: 'example001.com',
+      success_since: '2026-07-20 10:00',
+    };
+    const summary = makeSummary();
+
+    processAntibotAcceptedResult(
+      site,
+      makeResult({
+        oldHost: 'example001.com',
+        newHost: 'example001.com',
+        startedHost: 'example001.com',
+        additionalWorkingDomains: ['nopattern.com', 'another.xyz'],
+      }),
+      summary,
+      false,
+      '2026-07-22 17:21',
+    );
+
+    expect(site.last_known_mirror).toBe('example001.com');
+    expect(summary.replacements).toHaveLength(0);
+    expect(summary.updated).toBe(0);
+    expect(summary.unchanged).toBe(1);
+    expect(summary.antibotAccepted).toBe(0);
+  });
+
+  test('additional cross-pattern domains → unchanged, no replacements', () => {
+    const site = {
+      last_known_mirror: 'example001.com',
+      success_since: '2026-07-20 10:00',
+    };
+    const summary = makeSummary();
+    const warn = jest.fn();
+
+    processAntibotAcceptedResult(
+      site,
+      makeResult({
+        oldHost: 'example001.com',
+        newHost: 'example001.com',
+        startedHost: 'example001.com',
+        additionalWorkingDomains: ['other001.com', 'other002.com'],
+      }),
+      summary,
+      false,
+      '2026-07-22 17:21',
+      { warn },
+    );
+
+    expect(site.last_known_mirror).toBe('example001.com');
+    expect(summary.replacements).toHaveLength(0);
+    expect(summary.updated).toBe(0);
+    expect(summary.unchanged).toBe(1);
+    expect(summary.antibotAccepted).toBe(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalledWith('testsite', expect.stringContaining('other001.com, other002.com'));
   });
 });

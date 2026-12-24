@@ -493,6 +493,7 @@ Result in filter: example949.com,example950.com,example951.com,example955.com
 
 - `force_search_ahead` triggers heuristic search to find neighboring domains
 - All found final domains (even behind antibot) are added to filter rules
+- If the canonical mirror stays the same, the filter still receives all additional working pattern domains
 - This is preferred over missing actual domains — better to have extra domains in the rule than to miss a working one
 
 ```text
