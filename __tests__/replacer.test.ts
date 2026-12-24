@@ -527,8 +527,19 @@ describe('3.3 processLine — additional domains in $domain= parameters', () => 
   test('$domain=old.com (single value) → $domain=new432.com|new433.com (adds additional domains)', () => {
     // Regression test: single-value $domain= must also get additional domains from additionalDomainsMap
     const result = processLine('||example.com^$domain=old.com', hostMap, emptyInitialMap, emptyPriorityMap, additionalDomainsMap);
-    expect(result[0]).toContain('new432.com');
-    expect(result[0]).toContain('new433.com');
+    expect(result[0]).toBe('||example.com^$domain=new432.com|new433.com');
+  });
+
+  test('$domain=single.com (no additional domains) → just replaced, no expansion', () => {
+    const hostMap2 = new Map([['single.com', 'replaced.com']]);
+    const result = processLine('||example.com^$domain=single.com', hostMap2, emptyInitialMap, emptyPriorityMap, additionalDomainsMap);
+    expect(result[0]).toBe('||example.com^$domain=replaced.com');
+  });
+
+  test('$domain=unchanged.com (hostMap maps to self, no additional) → unchanged', () => {
+    const hostMap3 = new Map([['unchanged.com', 'unchanged.com']]);
+    const result = processLine('||example.com^$domain=unchanged.com', hostMap3, emptyInitialMap, emptyPriorityMap, additionalDomainsMap);
+    expect(result[0]).toBe('||example.com^$domain=unchanged.com');
   });
 });
 

@@ -2,9 +2,16 @@
 
 This project follows Keep a Changelog structure with SemVer-oriented release numbers.
 
-## [1.5.1] - 2026-07-20
+## [1.5.1] - 2026-07-23
 
 ### Fixed
+
+- Antibot-accepted watchers with `force_search_ahead` and an unchanged canonical
+  host no longer drop the collected additional working domains. The antibot branch
+  in `src/index.ts` skipped replacement generation entirely when the canonical host
+  matched `last_known_mirror` — even if `force_search_ahead` had discovered other
+  pattern domains. Now replacements are generated whenever additional pattern domains
+  exist, mirroring the non-antibot branch behavior.
 
 - `$domain=` parameters with a single value (no `|` separator) did not receive
   additional domains from `force_search_ahead`. The single-value branch used
