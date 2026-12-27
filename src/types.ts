@@ -64,6 +64,19 @@ export interface Config {
   };
 }
 
+export interface MirrorExtractRule {
+  /** Optional rule name for diagnostics */
+  name?: string;
+  /** Optional CSS selector (default: whole document/HTML) */
+  selector?: string;
+  /** Optional regex string or /regex/flags literal applied to source text */
+  pattern?: string;
+  /** Optional regex string or /regex/flags literal applied to normalized node text */
+  text_regex?: string;
+  /** Optional regex string or /regex/flags literal restricting extracted hostnames */
+  host_pattern?: string;
+}
+
 export interface WatcherSite {
   initial_domain?: string;
   last_known_mirror: string;
@@ -83,6 +96,8 @@ export interface WatcherSite {
   geoblock?: string;
   /** Allow specific phrases from global skip_text for this site (exact match exclusion) */
   skip_text_allow?: string[];
+  /** Rules for extracting a target mirror hostname from HTML/script text without JS execution */
+  mirror_extract?: MirrorExtractRule[];
   /** Historical fallback: last 5 working domains (chronological order, oldest first) */
   heuristic_history?: string[];
   /** Pattern change detection: true when current domain is non-pattern (deleted when pattern found) */

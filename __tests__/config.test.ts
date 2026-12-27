@@ -84,6 +84,43 @@ sites:
     expect(watchers.sites['example001.com'].last_known_mirror).toBe('example020.com');
   });
 
+  test('loadWatchers loads mirror_extract rules and saveWatchers preserves them', async () => {
+    const watchersContent = [
+      'sites:',
+      '  Example Site:',
+      '    last_known_mirror: example001.com',
+      '    mirror_extract:',
+      '      - name: script-rule',
+      '        selector: script',
+      "        pattern: '/var\\s+MIRROR\\s*=\\s*[\"'']([^\"'']+)[\"'']/i'",
+      "        host_pattern: '^example\\d+\\.com$'",
+      '      - name: fallback',
+      '        text_regex: "^Watch$"',
+    ].join('\n') + '\n';
+    const watchersPath = join(tempDir, 'watchers.yml');
+    writeFileSync(watchersPath, watchersContent, 'utf-8');
+
+    const watchers = await loadWatchers(watchersPath);
+    const rules = watchers.sites['Example Site'].mirror_extract;
+    expect(rules).toEqual([
+      {
+        name: 'script-rule',
+        selector: 'script',
+        pattern: '/var\\s+MIRROR\\s*=\\s*["\']([^"\']+)["\']/i',
+        host_pattern: '^example\\d+\\.com$',
+      },
+      {
+        name: 'fallback',
+        text_regex: '^Watch$',
+      },
+    ]);
+
+    watchers.sites['Example Site'].success_since = '2026-12-24 12:00';
+    await saveWatchers(watchers, watchersPath);
+    const reloaded = await loadWatchers(watchersPath);
+    expect(reloaded.sites['Example Site'].mirror_extract).toEqual(rules);
+  });
+
   test('saveWatchers preserves all comment positions (rich)', async () => {
     // Note: inline comment after `sites:` at root level is lost by yaml library's
     // parseDocument+stringify round-trip — that's a library limitation, not ours.
