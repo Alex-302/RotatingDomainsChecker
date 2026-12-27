@@ -18,6 +18,7 @@ updates filter rules. Available as both a standalone tool and a GitHub Action.
 - [Configuration](#configuration)
   - [config.yml](#configyml)
   - [watchers.yml](#watchersyml)
+- [Mirror Extraction Rules](#mirror-extraction-rules)
 - [Integration Guide](#integration-guide)
   - [Integration with Filters Repository](#integration-with-filters-repository)
   - [Using Your Own Fork](#using-your-own-fork)
@@ -99,6 +100,7 @@ For advanced use cases (fork, customization), see the [Integration Guide](#integ
   - `domain[N][text].tld` - number with text suffix (e.g., `example126aa.de`)
   - `[N]domain.tld` - number before domain name (e.g., `7example.com`)
 - Verify key phrases in HTML using `probe_text`
+- Extract mirror links/hostnames from HTML or inline scripts with `mirror_extract` rules
 - Verify URLs/paths via `path` to avoid redirects to unrelated sites
 - Log complete redirect chains
 - Automatic replacement in filter files
@@ -242,6 +244,9 @@ sites:
       - This domain is parked
     skip_text_allow:                    # Allow specific phrases from global skip_text for this site
       - Redirecting...                  # Exact match exclusion — this phrase won't trigger skip
+    mirror_extract:                     # Optional: extract mirror host from HTML or inline scripts
+      - selector: "a.btn-mirror[href]"
+        host_pattern: '^example\d+\.com$'
 
     # Optional heuristic control
     disable_heuristic: false            # Disable heuristic search (default: false)
@@ -267,6 +272,197 @@ sites:
 ```
 
 </details>
+
+## Mirror Extraction Rules
+
+Some sites do not redirect with HTTP 3xx or a literal `location.replace("...")` call. Instead, the current
+entry page contains a mirror link or a JavaScript variable such as `var MIRROR = 'https://...'`. Use
+`mirror_extract` to extract the target hostname from the response body.
+
+```yaml
+sites:
+  Example Site:
+    initial_domain: https://example.org/watch
+    last_known_mirror: example100.com
+    mirror_extract:
+      - name: html-mirror-link
+        selector: 'a.btn-mirror[href]'
+        text_regex: '/watch\s+mirror/i'
+        host_pattern: '^example\d+\.com$'
+    probe_text:
+      - Example Video Player
+```
+
+`mirror_extract` is an ordered list of rules. The first rule that produces exactly one unique hostname wins.
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `name` | No | Optional rule label for diagnostics. |
+| `selector` | No | CSS selector for the elements to scan. If omitted, the whole document is scanned. |
+| `pattern` | No | Regex for the segment or URL. Uses capture group 1, or the full match if no group exists. |
+| `text_regex` | No | Regex filter applied to the normalized text of the selected element. |
+| `host_pattern` | No | Regex filter for hostname candidates. Only matching hostnames remain. |
+
+### How extraction works
+
+1. The HTML body is parsed as a DOM tree. Pretty-printed, multiline and minified HTML are handled the same way.
+2. `selector` chooses the elements to inspect. For `<script>`, raw text content is analyzed without HTML entity
+   decoding. For other elements, outer HTML is scanned with HTML entities decoded once in attribute context, so
+   link `href` attributes are included. Without a selector, the whole document is decoded once the same way.
+3. If `text_regex` is set, elements whose normalized text does not match are skipped.
+4. If `pattern` is set, the regex is applied to the selected source. A capture group limits the search area to
+   group 1. If no capture group is present, the full regex match is used.
+5. The scanner decodes JavaScript/JSON string escapes and extracts hostnames from the resulting text:
+   - URLs with `http://` or `https://`, protocol-relative URLs (`//`), and bare domains;
+   - JavaScript and JSON string escapes such as `https:\/\/example200.com` or `\u002F`;
+   - Base64/base64url tokens inside the selected segment are decoded automatically when plain scanning finds
+     no matching host. Ambiguous plain results are not overridden by Base64.
+6. `host_pattern` filters candidates when several hostnames are present.
+7. Exactly one unique hostname must remain. If zero or several different hostnames remain, the rule produces no
+   result and the next rule is tried.
+8. The found URL is followed as a continuation of the redirect chain. `processing.redirectDepth` still limits the
+   number of steps. `probe_text` and `path` are verified on the final target page.
+
+**JavaScript is never executed.** Scripts are treated as text only. There is no `eval`, `new Function`, `vm`, or
+browser emulation. Dynamic expressions and obfuscated code are not evaluated.
+
+Explicit `mirror_extract` rules run before `skip_text` handling and before generic JS/meta redirect processing.
+This lets a landing page declare an explicit mirror link or `MIRROR` variable even when `probe_text` or a
+`skip_text` phrase also appears on the entry page. The resolved target page is still checked normally with
+`skip_text`, `probe_text`, and `path`.
+
+### Regex syntax
+
+Regex values accept two forms:
+
+- a plain regex string without flags;
+- a JavaScript-style literal `/regex/flags` with flags such as `i`, `m`, `s`, `u`, or `g`.
+
+Use single quotes or a YAML block scalar to keep single backslashes readable:
+
+```yaml
+# Plain regex string (no flags)
+host_pattern: '^example\d+\.com$'
+```
+
+```yaml
+# Literal syntax with case-insensitive flag
+pattern: >-
+  /var\s+MIRROR\s*=\s*["']([^"']+)["']/i
+```
+
+If a regex contains `/` and uses the `/regex/flags` form, escape the slash as `\/`. When no flags are needed,
+the plain string form avoids slash escaping. In YAML double-quoted strings, backslashes must be doubled
+(`"^example\\d+\\.com$"`). Single-quoted strings and block scalars keep `\d`, `\s` and `\.` as written.
+
+Capture groups and full-match behavior:
+
+```yaml
+# Group 1 is used: the URL/string inside the quotes
+pattern: >-
+  /MIRROR\s*=\s*["']([^"']+)["']/i
+```
+
+```yaml
+# No capture group: the whole match is scanned for hostnames
+pattern: >-
+  /MIRROR\s*=\s*["'][^"']+["']/i
+```
+
+```yaml
+# Capture up to 250 characters after the MIRROR marker
+pattern: >-
+  /MIRROR[\s\S]{0,250}/i
+```
+
+### Example 1: HTML link extraction
+
+The entry page contains several links, including advertisements. The target mirror link is identified by its
+CSS class and text:
+
+```html
+<a class="btn-mirror" href="https://example101.com/watch">
+    Watch mirror
+</a>
+```
+
+Watcher configuration with both `initial_domain` and `last_known_mirror`:
+
+```yaml
+sites:
+  Example HTML Site:
+    initial_domain: https://example.org/watch
+    last_known_mirror: example100.com
+    mirror_extract:
+      - name: html-mirror-link
+        selector: 'a.btn-mirror[href]'
+        text_regex: '/watch\s+mirror/i'
+        host_pattern: '^example\d+\.com$'
+    probe_text:
+      - Example Video Player
+```
+
+Result:
+
+- the selector finds `a.btn-mirror[href]`;
+- the scanner extracts `example101.com` from `href`;
+- the watcher and filter rules replace `example100.com` with `example101.com`;
+- `example.org` is discovery-only because `initial_domain` contains a path, so it is not replaced in filters.
+
+### Example 2: Inline script extraction
+
+The entry page contains a script with an escaped mirror URL or a Base64-encoded value:
+
+```html
+<script>
+var MIRROR = 'https:\/\/example200.com\/e\/abc123';
+window.location.replace(MIRROR);
+</script>
+```
+
+```yaml
+sites:
+  Example Script Site:
+    initial_domain: https://example.org/e/abc123
+    last_known_mirror: example199.com
+    mirror_extract:
+      - name: js-mirror-variable
+        selector: 'script:not([src])'
+        pattern: >-
+          /var\s+MIRROR\s*=\s*["']([^"']+)["']/i
+        host_pattern: '^example\d+\.com$'
+    probe_text:
+      - /player.js
+```
+
+Result:
+
+- the pattern captures `https:\/\/example200.com\/e\/abc123`;
+- the scanner unescapes it to `https://example200.com/e/abc123`;
+- `host_pattern` confirms `example200.com`;
+- the target page is checked with `probe_text`;
+- `example199.com` is replaced with `example200.com` in watcher state and filter rules;
+- `example.org` is discovery-only because `initial_domain` contains a path.
+
+If the captured value is Base64, for example `aHR0cHM6Ly9leGFtcGxlMjAwLmNvbS9lL2FiYzEyMw==`, the scanner decodes it
+automatically and extracts the hostname. No separate option is needed.
+
+### Example 3: selecting one hostname among several URLs
+
+When a script contains multiple URLs, use `host_pattern` to select the target hostname regardless of URL order:
+
+```yaml
+sites:
+  Example JSON-LD Site:
+    initial_domain: https://example.org/page
+    last_known_mirror: example100.com
+    mirror_extract:
+      - selector: 'script[type="application/ld+json"]'
+        host_pattern: '^example\d+\.com$'
+```
+
+The scanner finds all hostnames in the selected script. `host_pattern` keeps only the matching mirror hostname.
+If several different hostnames still match, the rule is ambiguous and does not redirect.
 
 ## Integration Guide
 
@@ -643,20 +839,45 @@ sites:
 ## Replacement Logic
 
 1. **Redirect Resolution**: Follow HTTP 3xx redirects
-2. **JS/Meta Redirect Resolution**: Parse HTML body for JavaScript (`location.replace()`, `window.location.href`,
+2. **Mirror Extraction Rules**: If `mirror_extract` is configured, extract the target hostname from HTML or script
+   text and follow its URL as a redirect-chain step. This runs before `skip_text`, JS/meta redirect handling, and the
+   early-exit rule below, and never executes JavaScript. See [Mirror Extraction Rules](#mirror-extraction-rules)
+3. **Parked Domain Detection**: Check response body against `skip_text` phrases before following client-side redirects
+   — if matched, the domain is considered parked/expired and heuristic search is triggered. Individual phrases can be
+   excluded per-site using `skip_text_allow` in `watchers.yml` (exact match)
+4. **JS/Meta Redirect Resolution**: Parse HTML body for JavaScript (`location.replace()`, `window.location.href`,
    `location.href`) and `<meta http-equiv="refresh">` redirects and follow them as part of the same redirect chain
-3. **Early Exit on JS Redirect**: If `probe_text` is configured and matched on the current domain, and the next
+5. **Early Exit on JS Redirect**: If `probe_text` is configured and matched on the current domain, and the next
    redirect is a client-side JS redirect, stop following and treat the current domain as the working mirror. This
    prevents JS redirects (often anti-cloning/decoy protection) from leading to dead ends. Meta refresh redirects are
    always followed (server-like behavior). When `force_search_ahead` is enabled, heuristic search continues to find
    additional working domains even after early exit
-4. **Parked Domain Detection**: Check response body against `skip_text` phrases before following client-side redirects
-   — if matched, the domain is considered parked/expired and heuristic search is triggered. Individual phrases can be
-   excluded per-site using `skip_text_allow` in `watchers.yml` (exact match)
-5. **Heuristic Search**: Try numbered domain patterns
-6. **Content Verification**: Check `probe_text` and `path`
-7. **Filter Updates**: Replace old domains with new ones
-8. **Git Operations**: Create commits or PRs
+6. **Heuristic Search**: Try numbered domain patterns
+7. **Content Verification**: Check `probe_text` and `path`
+8. **Filter Updates**: Replace old domains with new ones
+9. **Git Operations**: Create commits or PRs
+
+### JavaScript and Meta Redirect Examples
+
+The resolver follows static redirects from the HTML body:
+
+```html
+<script>location.replace("https://example001.com/page")</script>
+<script>window.location.href = "https://example001.com/page"</script>
+<script>window.location = "https://example001.com/page"</script>
+<script>location.href = "https://example001.com/page"</script>
+<meta http-equiv="refresh" content="0;URL=https://example001.com/page">
+```
+
+Important limits:
+
+- Only quoted literal URLs are extracted. Dynamic calls such as
+  `window.location.replace(dest.toString())` or `window.location.replace(MIRROR)` are not evaluated and the page is
+  treated as the final response.
+- If `probe_text` matches the current page and the next redirect is a JS redirect, the resolver stops early and
+  accepts the current page as the working domain. Meta refresh redirects continue instead.
+- There are no separate `follow_js_redirects` or `follow_meta_refresh` options. Follow behavior is controlled by the
+  general `processing.redirectDepth` limit.
 
 ## Logging
 
@@ -840,7 +1061,7 @@ and `child_process`. All test files are configured to run with `--experimental-v
 
 ## Requirements
 
-- Node.js 20+
+- Node.js 20.18.1+
 - npm
 - Git
 

@@ -1,4 +1,5 @@
 import type { Config, RedirectResult, RedirectChainEntry, WatcherSite } from "./types.js";
+import { extractMirrorTarget } from "./mirrorExtractor.js";
 
 /**
  * Redirect info extracted from HTML body by extractJsRedirect.
@@ -109,11 +110,14 @@ export class HttpResolver {
 
         // Success case
         if (response.status >= 200 && response.status < 300) {
-          // Capture body for content probing (text/html only)
+          // Capture body for content probing (text/html/xhtml only)
           let finalBody: string | undefined;
+          let isHtml = false;
           try {
-            const contentType = response.headers.get("content-type") || "";
-            if (contentType.includes("text/html") || contentType.includes("text/plain")) {
+            const contentType = (response.headers.get("content-type") || "").toLowerCase();
+            const isHtmlContent = contentType.includes("text/html") || contentType.includes("application/xhtml+xml");
+            if (isHtmlContent || contentType.includes("text/plain")) {
+              isHtml = isHtmlContent;
               finalBody = await response.text();
             } else {
               // Non-text content, just consume to release connection
@@ -130,7 +134,49 @@ export class HttpResolver {
             hasProbeText = probeText.every(text => finalBody.includes(text));
           }
 
-          // Then check global skip_text — detect parked/expired domains
+          // Apply explicit mirror_extract rules before skip_text and before generic
+          // JS/meta redirect handling so an explicit rule overrides skip_text and
+          // the probe_text early-exit logic.
+          if (isHtml && finalBody && site?.mirror_extract && site.mirror_extract.length > 0) {
+            const target = extractMirrorTarget(finalBody, site.mirror_extract);
+            if (target) {
+              let targetUrl: string | undefined;
+              try {
+                targetUrl = new URL(target.url, currentUrl).href;
+              } catch {
+                // Ignore malformed extracted URL and fall through to normal handling
+              }
+
+              let sameAsCurrent = false;
+              if (targetUrl) {
+                try {
+                  sameAsCurrent = targetUrl === new URL(currentUrl).href;
+                } catch {
+                  sameAsCurrent = targetUrl === currentUrl;
+                }
+              }
+
+              if (targetUrl && !sameAsCurrent) {
+                chain[chain.length - 1].location = targetUrl;
+                currentUrl = targetUrl;
+                depth++;
+
+                if (depth > this.config.processing.redirectDepth) {
+                  return {
+                    success: false,
+                    finalUrl: currentUrl,
+                    finalHost: new URL(currentUrl).hostname,
+                    statusCode: response.status,
+                    redirectChain: chain,
+                    error: `Exceeded max redirect depth (${this.config.processing.redirectDepth})`,
+                  };
+                }
+                continue;
+              }
+            }
+          }
+
+          // Then check global skip_text - detect parked/expired domains
           // Skip only if probe_text is NOT present (to avoid false positives)
           const skipPhrase = this.containsSkipText(finalBody, site?.skip_text_allow);
           if (skipPhrase && !hasProbeText) {

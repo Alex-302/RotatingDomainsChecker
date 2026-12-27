@@ -32,10 +32,14 @@
   "author": "",
   "license": "MIT",
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.18.1"
   },
   "dependencies": {
+    "cheerio": "^1.2.0",
+    "entities": "^4.5.0",
+    "linkify-it": "^6.1.2",
     "table": "^6.8.1",
+    "tlds": "^1.261.0",
     "yaml": "^2.8.2"
   },
   "devDependencies": {
